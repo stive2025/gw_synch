@@ -542,6 +542,51 @@ class SynchronizationController extends Controller
         }
     }
 
+    /**
+     * Publica en el servicio de clientes los teléfonos y direcciones de un contacto FACES
+     * que aún no estén registrados ($customer = respuesta del servicio, puede ser null).
+     */
+    private function syncPhonesAndAddresses(string $ci, object $facesContact, ?array $customer): array
+    {
+        $res = ['phones_created' => 0, 'addresses_created' => 0, 'errors' => 0];
+
+        $servicePhoneNumbers = collect($customer['phones'] ?? [])->pluck('phone_number')->toArray();
+        $phonesByType = [
+            'MÓVIL' => $facesContact->mobile_phones ?? '',
+            'FIJO'  => $facesContact->landline_phones ?? '',
+        ];
+        foreach ($phonesByType as $type => $raw) {
+            $phones = array_filter(array_map('trim', explode(',', (string) $raw)));
+            foreach ($phones as $phone) {
+                if (in_array($phone, $servicePhoneNumbers)) continue;
+                if ($this->postPhoneToCustomerService($ci, $phone, $type)) {
+                    $res['phones_created']++;
+                    $servicePhoneNumbers[] = $phone;
+                } else {
+                    $res['errors']++;
+                }
+            }
+        }
+
+        $serviceAddressTypes = collect($customer['addresses'] ?? [])->pluck('address_type')->toArray();
+        $addressesByType = [
+            'DOMICILIO' => $facesContact->direccion_domicilio ?? null,
+            'TRABAJO'   => $facesContact->direccion_trabajo ?? null,
+        ];
+        foreach ($addressesByType as $type => $addr) {
+            // FACES envía la dirección como objeto con campos vacíos cuando no existe
+            if (!is_object($addr) || trim($addr->address ?? '') === '') continue;
+            if (in_array($type, $serviceAddressTypes)) continue;
+            if ($this->postAddressToCustomerService($ci, $addr, $type)) {
+                $res['addresses_created']++;
+            } else {
+                $res['errors']++;
+            }
+        }
+
+        return $res;
+    }
+
     private function createCustomerInService(string $identification, object $facesContact): ?array
     {
         $fullName = trim($facesContact->fullName ?? '');
@@ -757,70 +802,19 @@ class SynchronizationController extends Controller
             'updated' => $stats['clients_updated']
         ]);
 
-        // FASE 4: Teléfonos — solo en el servicio centralizado (collection_contacts eliminada)
+        // FASE 4 y 5: Teléfonos y direcciones — solo en el servicio centralizado
         foreach ($facesContactByCi as $ci => $facesContact) {
-            $customer = $customersByCI[$ci] ?? null;
             if (!$clients->has($ci)) continue;
-
-            // Teléfonos ya registrados en el servicio
-            $servicePhoneNumbers = collect($customer['phones'] ?? [])->pluck('phone_number')->toArray();
-
-            // Publicar en el servicio los teléfonos de FACES que aún no estén registrados
-            if (!empty($facesContact->mobile_phones)) {
-                foreach (array_filter(array_map('trim', explode(',', $facesContact->mobile_phones)), fn($p) => !empty($p)) as $phone) {
-                    if (!in_array($phone, $servicePhoneNumbers)) {
-                        if ($this->postPhoneToCustomerService($ci, $phone, 'MÓVIL')) {
-                            $stats['phones_created']++;
-                        } else {
-                            $stats['errors']++;
-                        }
-                    }
-                }
-            }
-            if (!empty($facesContact->landline_phones)) {
-                foreach (array_filter(array_map('trim', explode(',', $facesContact->landline_phones)), fn($p) => !empty($p)) as $phone) {
-                    if (!in_array($phone, $servicePhoneNumbers)) {
-                        if ($this->postPhoneToCustomerService($ci, $phone, 'FIJO')) {
-                            $stats['phones_created']++;
-                        } else {
-                            $stats['errors']++;
-                        }
-                    }
-                }
-            }
+            $res = $this->syncPhonesAndAddresses((string) $ci, $facesContact, $customersByCI[$ci] ?? null);
+            $stats['phones_created']    += $res['phones_created'];
+            $stats['addresses_created'] += $res['addresses_created'];
+            $stats['errors']            += $res['errors'];
         }
 
-        Log::channel('credits')->info("Phones processed", ['created' => $stats['phones_created']]);
-
-        // FASE 5: Direcciones — solo en el servicio centralizado (collection_directions eliminada)
-        foreach ($facesContactByCi as $ci => $facesContact) {
-            $customer = $customersByCI[$ci] ?? null;
-            if (!$clients->has($ci)) continue;
-
-            // Tipos de dirección ya registrados en el servicio
-            $serviceAddressTypes = collect($customer['addresses'] ?? [])->pluck('address_type')->toArray();
-
-            if (!empty($facesContact->direccion_domicilio) && is_object($facesContact->direccion_domicilio)) {
-                if (!in_array('DOMICILIO', $serviceAddressTypes)) {
-                    if ($this->postAddressToCustomerService($ci, $facesContact->direccion_domicilio, 'DOMICILIO')) {
-                        $stats['addresses_created']++;
-                    } else {
-                        $stats['errors']++;
-                    }
-                }
-            }
-            if (!empty($facesContact->direccion_trabajo) && is_object($facesContact->direccion_trabajo)) {
-                if (!in_array('TRABAJO', $serviceAddressTypes)) {
-                    if ($this->postAddressToCustomerService($ci, $facesContact->direccion_trabajo, 'TRABAJO')) {
-                        $stats['addresses_created']++;
-                    } else {
-                        $stats['errors']++;
-                    }
-                }
-            }
-        }
-
-        Log::channel('credits')->info("Addresses processed", ['created' => $stats['addresses_created']]);
+        Log::channel('credits')->info("Phones/addresses processed", [
+            'phones'    => $stats['phones_created'],
+            'addresses' => $stats['addresses_created']
+        ]);
 
         // FASE 6: Relaciones Client-Credit
         $relationshipsMap = [];
@@ -928,6 +922,8 @@ class SynchronizationController extends Controller
 
         $clientsUpdated       = 0;
         $clientsCreatedLocal  = 0;
+        $phonesCreated        = 0;
+        $addressesCreated     = 0;
         $managementUpdated    = 0;
         $customersCreated     = 0;
         $relationshipsCreated = 0;
@@ -1082,6 +1078,12 @@ class SynchronizationController extends Controller
                 $managementUpdated += DB::table('management')
                     ->where('client_identification', $ci)
                     ->update(['client_name' => $name]);
+
+                // Teléfonos y direcciones de FACES en el servicio de clientes
+                $res = $this->syncPhonesAndAddresses($ci, $facesContact, $customer);
+                $phonesCreated    += $res['phones_created'];
+                $addressesCreated += $res['addresses_created'];
+                $errors           += $res['errors'];
             }
 
             // FASE 6: relaciones client_credit (titular/garantes)
@@ -1159,6 +1161,8 @@ class SynchronizationController extends Controller
             'active_credits'        => $activeCredits->count(),
             'clients_created'       => $clientsCreatedLocal,
             'clients_updated'       => $clientsUpdated,
+            'phones_created'        => $phonesCreated,
+            'addresses_created'     => $addressesCreated,
             'management_updated'    => $managementUpdated,
             'customers_created'     => $customersCreated,
             'relationships_created' => $relationshipsCreated,
