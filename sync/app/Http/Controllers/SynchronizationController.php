@@ -927,19 +927,25 @@ class SynchronizationController extends Controller
         ini_set('memory_limit', '-1');
 
         $clientsUpdated       = 0;
+        $clientsCreatedLocal  = 0;
         $managementUpdated    = 0;
         $customersCreated     = 0;
         $relationshipsCreated = 0;
         $relationshipsUpdated = 0;
         $errors               = 0;
 
-        // ?sync_ids=FACES-1,FACES-2 -> procesa solo esos créditos (sin filtro de titular)
-        // ?all=1                    -> procesa todos los créditos activos
-        // (sin parámetros)          -> solo créditos sin TITULAR en client_credit
+        // ?sync_ids=2025144363,2026145070 -> procesa solo esos créditos (sin filtro de titular)
+        //   (se acepta también el prefijo "FACES-" del reporte; se elimina)
+        // ?all=1                           -> procesa todos los créditos activos
+        // (sin parámetros)                 -> solo créditos sin TITULAR en client_credit
         $syncIds = $request->input('sync_ids');
         if (is_string($syncIds)) {
-            $syncIds = array_filter(array_map('trim', explode(',', $syncIds)));
+            $syncIds = explode(',', $syncIds);
         }
+        $syncIds = array_values(array_filter(array_map(
+            fn($id) => preg_replace('/^FACES-/i', '', trim((string) $id)),
+            (array) $syncIds
+        )));
         $processAll = $request->boolean('all') || !empty($syncIds);
 
         $totalActiveCredits = DB::table(env('SCHEMA_API_CREDIT'))
@@ -948,6 +954,9 @@ class SynchronizationController extends Controller
             ->when(!empty($syncIds), fn($q) => $q->whereIn('sync_id', $syncIds))
             ->select('id', 'sync_id')
             ->get();
+
+        $syncIdsNotFound = array_values(array_diff($syncIds, $totalActiveCredits->pluck('sync_id')->all()));
+        $customersNotCreated = [];
 
         if ($processAll) {
             $activeCredits = $totalActiveCredits;
@@ -1031,6 +1040,8 @@ class SynchronizationController extends Controller
                     if ($created) {
                         $customersByCI[$ci] = $created;
                         $customersCreated++;
+                    } else {
+                        $customersNotCreated[] = (string) $ci;
                     }
                 }
             }
@@ -1047,9 +1058,26 @@ class SynchronizationController extends Controller
                 }
                 if ($name === '') continue;
 
-                $clientsUpdated += DB::table(env('SCHEMA_API_CLIENT'))
-                    ->where('ci', $ci)
-                    ->update(['name' => $name, 'updated_at' => now()]);
+                $ci = (string) $ci;
+                $clientExists = DB::table(env('SCHEMA_API_CLIENT'))->where('ci', $ci)->exists();
+
+                if ($clientExists) {
+                    $clientsUpdated += DB::table(env('SCHEMA_API_CLIENT'))
+                        ->where('ci', $ci)
+                        ->update(['name' => $name, 'updated_at' => now()]);
+                } else {
+                    // Sin fila local en clients el crédito no muestra sus clientes: insertarla
+                    DB::table(env('SCHEMA_API_CLIENT'))->insert([
+                        'name'              => $name,
+                        'ci'                => $ci,
+                        'gender'            => $customer['gender'] ?? $facesContact->Sexo ?? null,
+                        'civil_status'      => $customer['civil_status'] ?? $facesContact->Estado_civil ?? null,
+                        'economic_activity' => $customer['financial_information']['economic_activity'] ?? $facesContact->sector_economico ?? null,
+                        'created_at'        => now(),
+                        'updated_at'        => now(),
+                    ]);
+                    $clientsCreatedLocal++;
+                }
 
                 $managementUpdated += DB::table('management')
                     ->where('client_identification', $ci)
@@ -1129,12 +1157,15 @@ class SynchronizationController extends Controller
         return [
             'success'               => true,
             'active_credits'        => $activeCredits->count(),
+            'clients_created'       => $clientsCreatedLocal,
             'clients_updated'       => $clientsUpdated,
             'management_updated'    => $managementUpdated,
             'customers_created'     => $customersCreated,
             'relationships_created' => $relationshipsCreated,
             'relationships_updated' => $relationshipsUpdated,
-            'errors'                => $errors
+            'errors'                => $errors,
+            'sync_ids_not_found'    => $syncIdsNotFound,
+            'customers_not_created' => $customersNotCreated,
         ];
     }
 
