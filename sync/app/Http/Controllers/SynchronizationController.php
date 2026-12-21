@@ -921,7 +921,7 @@ class SynchronizationController extends Controller
         return $stats;
     }
 
-    public function fixClientNames()
+    public function fixClientNames(Request $request)
     {
         set_time_limit(0);
         ini_set('memory_limit', '-1');
@@ -933,23 +933,37 @@ class SynchronizationController extends Controller
         $relationshipsUpdated = 0;
         $errors               = 0;
 
+        // ?sync_ids=FACES-1,FACES-2 -> procesa solo esos créditos (sin filtro de titular)
+        // ?all=1                    -> procesa todos los créditos activos
+        // (sin parámetros)          -> solo créditos sin TITULAR en client_credit
+        $syncIds = $request->input('sync_ids');
+        if (is_string($syncIds)) {
+            $syncIds = array_filter(array_map('trim', explode(',', $syncIds)));
+        }
+        $processAll = $request->boolean('all') || !empty($syncIds);
+
         $totalActiveCredits = DB::table(env('SCHEMA_API_CREDIT'))
             ->where('business_id', env('BUSINESS_ID'))
             ->where('sync_status', 'ACTIVE')
+            ->when(!empty($syncIds), fn($q) => $q->whereIn('sync_id', $syncIds))
             ->select('id', 'sync_id')
             ->get();
 
-        // Solo créditos sin ninguna relación en client_credit o sin titular asignado
-        $creditIdsWithTitular = DB::table('client_credit')
-            ->whereIn('credit_id', $totalActiveCredits->pluck('id'))
-            ->where('type', 'TITULAR')
-            ->distinct()
-            ->pluck('credit_id')
-            ->flip();
+        if ($processAll) {
+            $activeCredits = $totalActiveCredits;
+        } else {
+            // Solo créditos sin titular asignado en client_credit
+            $creditIdsWithTitular = DB::table('client_credit')
+                ->whereIn('credit_id', $totalActiveCredits->pluck('id'))
+                ->where('type', 'TITULAR')
+                ->distinct()
+                ->pluck('credit_id')
+                ->flip();
 
-        $activeCredits = $totalActiveCredits
-            ->reject(fn($credit) => isset($creditIdsWithTitular[$credit->id]))
-            ->values();
+            $activeCredits = $totalActiveCredits
+                ->reject(fn($credit) => isset($creditIdsWithTitular[$credit->id]))
+                ->values();
+        }
 
         $batches      = $activeCredits->chunk(500)->values();
         $totalBatches = $batches->count();
@@ -1021,13 +1035,17 @@ class SynchronizationController extends Controller
                 }
             }
 
-            // Corrección de nombres en client/management con los datos del servicio
-            foreach ($customersByCI as $ci => $customer) {
+            // Corrección de nombres en client/management: servicio primero, FACES como respaldo
+            foreach ($facesContactByCi as $ci => $facesContact) {
+                $customer  = $customersByCI[$ci] ?? null;
                 $lastName  = $customer['last_name']  ?? null;
                 $firstName = $customer['first_name'] ?? null;
-                if (empty($lastName) && empty($firstName)) continue;
 
                 $name = trim(($lastName ?? '') . ' ' . ($firstName ?? ''));
+                if ($name === '') {
+                    $name = trim(preg_replace('/\s+/', ' ', $facesContact->fullName ?? ''));
+                }
+                if ($name === '') continue;
 
                 $clientsUpdated += DB::table(env('SCHEMA_API_CLIENT'))
                     ->where('ci', $ci)
