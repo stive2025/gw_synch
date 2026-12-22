@@ -196,6 +196,7 @@ class SynchronizationController extends Controller
                         'collection_expenses' => $creditData->gastos_cobranza ?? 0.0,
                         'legal_expenses' => $creditData->gastos_judiciales ?? 0.0,
                         'other_values' => $creditData->otros_valores ?? 0.0,
+                        'liquid_estrategia' => $creditData->LiquidEstrategia ?? 0.0,
                         'date_offer' => $creditData->oferta ?? '',
                         'date_promise' => $creditData->compromiso ?? '',
                         'date_notification' => $creditData->notificacion ?? '',
