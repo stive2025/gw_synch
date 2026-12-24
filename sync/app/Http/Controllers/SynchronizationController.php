@@ -20,7 +20,7 @@ class SynchronizationController extends Controller
 
     private function getListCredits(string $query_date){
         try {
-            $response = Http::post(env('FACES_LIST_CREDITS'), [
+            $response = Http::connectTimeout(10)->timeout((int) env('FACES_CREDITS_TIMEOUT', 300))->post(env('FACES_LIST_CREDITS'), [
                 'credFechaConsulta' => $query_date
             ]);
 
@@ -130,6 +130,22 @@ class SynchronizationController extends Controller
         Log::channel('credits')->info("-----------------------------------------------------------------------");
         Log::channel('credits')->info($this::getQueryDate());
         $credits = $this->getListCredits($this::getQueryDate());
+
+        // Sin respuesta válida de FACES no se toca la tabla de créditos
+        if ($credits === null) {
+            $message = 'No se pudo obtener la lista de créditos desde FACES';
+
+            DB::table(env('SCHEMA_API_STATUS_SYNC'))->insert([
+                'sync_type' => 'SYNC-CREDITS',
+                'state_description' => $message,
+                'nro_syncs' => 0,
+                'state' => 'FAILED',
+                'business_id' => env('BUSINESS_ID'),
+                'campain_id' => env('CAMPAIN_ID')
+            ]);
+
+            return response()->json(['success' => false, 'error' => $message], 502);
+        }
 
         $batchSize = 500;
         $totalCredits = count($credits);
@@ -1647,9 +1663,10 @@ class SynchronizationController extends Controller
         ]);
 
         $query_date = $request->input('date');
+        set_time_limit(0);
 
         try {
-            $response = Http::post(env('FACES_LIST_CREDITS'), [
+            $response = Http::connectTimeout(10)->timeout((int) env('FACES_CREDITS_TIMEOUT', 300))->post(env('FACES_LIST_CREDITS'), [
                 'credFechaConsulta' => $query_date
             ]);
 
